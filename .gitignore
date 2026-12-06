@@ -1,0 +1,33 @@
+# Python / uv / tooling
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.pyright/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+
+# Large datasets, weights, and temporary caches (keep research/ logs & manifests tracked)
+data/
+datasets/
+weights/
+checkpoints/
+tmp/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+*.tar
+*.tar.gz
+*.zip
+*.ply
+*.obj
+*.glb
+*.npz
+*.npy
+
