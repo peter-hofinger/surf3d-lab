@@ -101,3 +101,4 @@ Promotion from `dev` to sealed `eval` is blocked unless `surf3d.harness.check_pr
 6. Two-control satisfaction for `semantic_candidate` / `hybrid_candidate` roles.
 7. Zero regression beyond the respective `RegimeKey` noise floor on any tracked regime.
 8. Verified, non-blank, SHA-256-matched visual comparison plates in `research/visuals/<run_id>/`.
+9. Non-empty `prior_art_ids` verified against `research/literature.jsonl` (rejecting phantom IDs) for candidate roles.

@@ -145,8 +145,8 @@ class NoiseFloorRecord(BaseModel):
     @field_validator("n_repeats")
     @classmethod
     def _validate_repeats(cls, value: int) -> int:
-        if value < 1:
-            raise ValueError("n_repeats must be >= 1")
+        if value < 2:
+            raise ValueError("n_repeats must be >= 2")
         return value
 
     @field_validator("dev_scene_ids")

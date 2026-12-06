@@ -244,3 +244,75 @@ def test_ledger_entry_json_round_trip() -> None:
     bad_dict["scene_ids"] = ["s1", "s3"]
     with pytest.raises(ValidationError):
         LedgerEntry.model_validate_json(json.dumps(bad_dict))
+
+
+def test_adversarial_schema_rejects_nan_empty_provenance_and_single_repeat() -> None:
+    with pytest.raises(ValidationError):
+        BackboneProvenance(components=())
+
+    with pytest.raises(ValidationError):
+        ComputeProfile(
+            setup_s=float("nan"),
+            train_s=0.0,
+            infer_s=1.0,
+            total_s=1.0,
+            peak_vram_gb=0.0,
+        )
+
+    with pytest.raises(ValidationError):
+        SurfaceMetrics(
+            accuracy_mean=float("inf"),
+            accuracy_median=0.0,
+            completeness_mean=0.0,
+            completeness_median=0.0,
+            chamfer_l1=0.0,
+            f_score={"tau_0.01": 1.0},
+            normal_angle_mean_deg=0.0,
+            normal_angle_median_deg=0.0,
+            normal_within_11_25_pct=100.0,
+            normal_within_22_5_pct=100.0,
+            boundary_accuracy_mean=0.0,
+            boundary_f_score=1.0,
+            scene_extent=1.0,
+            n_pred_elements=10,
+            n_gt_elements=10,
+        )
+
+    regime = RegimeKey(
+        regime_id="r",
+        backbone_id="b",
+        view_protocol="k4",
+        metric_family="surface_mesh",
+    )
+    with pytest.raises(ValidationError):
+        NoiseFloorRecord(
+            regime=regime,
+            metric_name="chamfer_l1",
+            floor_value=0.001,
+            method="repeat",
+            n_repeats=1,
+            dev_scene_ids=("s1",),
+            git_commit="abc",
+            timestamp_utc="2026-12-06T09:00:00+00:00",
+        )
+
+    unsigned_metrics = SurfaceMetrics(
+        accuracy_mean=0.01,
+        accuracy_median=0.01,
+        completeness_mean=0.01,
+        completeness_median=0.01,
+        chamfer_l1=0.01,
+        f_score={"tau_0.01": 0.9},
+        normal_angle_mean_deg=5.0,
+        normal_angle_median_deg=4.0,
+        normal_within_11_25_pct=90.0,
+        normal_within_22_5_pct=98.0,
+        boundary_accuracy_mean=0.01,
+        boundary_f_score=0.85,
+        scene_extent=1.0,
+        n_pred_elements=100,
+        n_gt_elements=100,
+        normal_sign_mode="unsigned",
+    )
+    restored = SurfaceMetrics.model_validate_json(unsigned_metrics.model_dump_json())
+    assert restored.normal_sign_mode == "unsigned"

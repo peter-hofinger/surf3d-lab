@@ -105,6 +105,11 @@ def append_ledger_entry(path: Path, entry: LedgerEntry) -> None:
             )
         if prev.run_id == entry.run_id:
             raise DuplicateEntryError(f"Duplicate run_id {entry.run_id!r} in {path}")
+        if entry.split == "eval" and prev.prereg.hypothesis_id == entry.prereg.hypothesis_id:
+            raise DuplicateEntryError(
+                f"Sealed eval already recorded for hypothesis_id {entry.prereg.hypothesis_id!r} "
+                "(single-shot policy)"
+            )
 
     new_dt = _parse_utc(entry.timestamp_utc)
     if existing:
@@ -198,13 +203,15 @@ def register_noise_floor(registry_path: Path, record: NoiseFloorRecord) -> Regim
 
 
 def _is_pareto_dominated(
-    point: tuple[float, float, float],
-    others: list[tuple[float, float, float]],
+    point: tuple[float, float, float, float],
+    others: list[tuple[float, float, float, float]],
 ) -> bool:
-    """Return True if another entry has <= total_s, <= chamfer_l1, and <= normal_deg (strict)."""
-    t, ch, norm = point
-    for ot, och, onorm in others:
-        if (ot <= t and och <= ch and onorm <= norm) and (ot < t or och < ch or onorm < norm):
+    """Return True if another entry dominates (total_s, chamfer_l1, normal_deg, -boundary_f)."""
+    t, ch, norm, neg_bf = point
+    for ot, och, onorm, oneg_bf in others:
+        if (ot <= t and och <= ch and onorm <= norm and oneg_bf <= neg_bf) and (
+            ot < t or och < ch or onorm < norm or oneg_bf < neg_bf
+        ):
             return True
     return False
 
@@ -230,12 +237,13 @@ def update_deliverables(
 
     pareto_payload: dict[str, list[dict[str, object]]] = {}
     for rkey in sorted(grouped.keys()):
-        entries = grouped[rkey]
+        entries = [e for e in grouped[rkey] if e.status != "crashed"]
         coords = [
             (
                 e.compute.total_s,
                 e.aggregate_metrics.chamfer_l1,
                 e.aggregate_metrics.normal_angle_mean_deg,
+                -e.aggregate_metrics.boundary_f_score,
             )
             for e in entries
         ]

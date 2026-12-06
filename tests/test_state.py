@@ -16,6 +16,7 @@ from surf3d.schema import (
     LiteratureEntry,
     NoiseFloorRecord,
     RegimeKey,
+    RunStatus,
     SplitName,
     SurfaceMetrics,
 )
@@ -48,6 +49,9 @@ def _make_entry(
     timestamp_utc: str,
     chamfer: float = 0.01,
     total_s: float = 1.0,
+    hypothesis_id: str | None = None,
+    status: RunStatus | None = None,
+    boundary_f: float = 0.80,
 ) -> LedgerEntry:
     metrics = SurfaceMetrics(
         accuracy_mean=chamfer,
@@ -61,13 +65,13 @@ def _make_entry(
         normal_within_11_25_pct=90.0,
         normal_within_22_5_pct=98.0,
         boundary_accuracy_mean=chamfer * 1.2,
-        boundary_f_score=0.80,
+        boundary_f_score=boundary_f,
         scene_extent=2.0,
         n_pred_elements=1000,
         n_gt_elements=1000,
     )
     prereg = HypothesisPreReg(
-        hypothesis_id=f"hyp_{run_id}",
+        hypothesis_id=hypothesis_id or f"hyp_{run_id}",
         regime=_regime(),
         role="baseline" if run_id == "base" else "geometric_candidate",
         targeted_bucket="waviness",
@@ -91,6 +95,7 @@ def _make_entry(
             ),
         )
     )
+    resolved_status: RunStatus = status or ("baseline" if run_id == "base" else "supported")
     return LedgerEntry(
         run_id=run_id,
         split=split,
@@ -109,7 +114,7 @@ def _make_entry(
         ),
         provenance=prov,
         visual_manifest=None,
-        status="baseline" if run_id == "base" else "supported",
+        status=resolved_status,
         physical_diagnosis="Verified surface delta.",
         timestamp_utc=timestamp_utc,
     )
@@ -223,3 +228,93 @@ def test_literature_and_deliverables_generation(tmp_path: Path) -> None:
     assert _regime().canonical_key in pareto_data["regimes"]
     assert "cand" in synth_p.read_text(encoding="utf-8")
     assert "Geometric Surface Smoothing" in lit_md_p.read_text(encoding="utf-8")
+
+
+def test_single_shot_eval_crashed_exclusion_and_atomic_safety(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ledger_path = tmp_path / "ledger.jsonl"
+    lit_path = tmp_path / "literature.jsonl"
+
+    append_ledger_entry(
+        ledger_path,
+        _make_entry(
+            "eval_1",
+            "eval",
+            "2026-12-06T09:00:00+00:00",
+            chamfer=0.02,
+            total_s=1.0,
+            hypothesis_id="h_single_shot",
+            boundary_f=0.70,
+        ),
+    )
+    # Second eval for the same hypothesis_id must fail even with a distinct run_id.
+    with pytest.raises(DuplicateEntryError):
+        append_ledger_entry(
+            ledger_path,
+            _make_entry(
+                "eval_2",
+                "eval",
+                "2026-12-06T09:01:00+00:00",
+                chamfer=0.01,
+                total_s=1.0,
+                hypothesis_id="h_single_shot",
+            ),
+        )
+
+    # Crashed run must be excluded from pareto.json even with artificially low chamfer/time,
+    # while high boundary_f_score keeps a non-dominated candidate on the 4D Pareto frontier.
+    append_ledger_entry(
+        ledger_path,
+        _make_entry(
+            "eval_crash",
+            "eval",
+            "2026-12-06T09:02:00+00:00",
+            chamfer=0.001,
+            total_s=0.2,
+            hypothesis_id="h_crash",
+            status="crashed",
+        ),
+    )
+    append_ledger_entry(
+        ledger_path,
+        _make_entry(
+            "eval_bnd",
+            "eval",
+            "2026-12-06T09:03:00+00:00",
+            chamfer=0.02,
+            total_s=1.1,
+            hypothesis_id="h_bnd",
+            boundary_f=0.95,
+        ),
+    )
+    pareto_p, synth_p, _ = update_deliverables(ledger_path, lit_path, tmp_path)
+    reg_frontier = json.loads(pareto_p.read_text(encoding="utf-8"))["regimes"][
+        _regime().canonical_key
+    ]
+    frontier_ids = {item["run_id"] for item in reg_frontier}
+    assert "eval_crash" not in frontier_ids
+    assert "eval_1" in frontier_ids
+    assert "eval_bnd" in frontier_ids
+    assert "eval_crash" in synth_p.read_text(encoding="utf-8")
+
+    # update_deliverables must reject a dev ledger.
+    dev_path = tmp_path / "dev_log.jsonl"
+    append_ledger_entry(dev_path, _make_entry("d1", "dev", "2026-12-06T09:00:00+00:00"))
+    with pytest.raises(SplitRoutingError):
+        update_deliverables(dev_path, lit_path, tmp_path)
+
+    # Atomic write safety: simulate failure during os.replace -> original file intact, no temp left.
+    safe_target = tmp_path / "protected.txt"
+    atomic_write_text(safe_target, "original")
+
+    def _boom(_src: Path | str, _dst: Path | str) -> None:
+        raise OSError("simulated disk failure")
+
+    monkeypatch.setattr("surf3d.state.os.replace", _boom)
+    with pytest.raises(OSError, match="simulated disk failure"):
+        atomic_write_text(safe_target, "corrupted")
+    assert safe_target.read_text(encoding="utf-8") == "original"
+    leftovers = [p for p in tmp_path.iterdir() if p.name.startswith(".protected.txt.")]
+    assert leftovers == []

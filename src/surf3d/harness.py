@@ -34,6 +34,7 @@ from surf3d.schema import (
     GateCheckItem,
     HypothesisPreReg,
     LedgerEntry,
+    LiteratureEntry,
     NoiseFloorRecord,
     NormalSignMode,
     PromotionGateReport,
@@ -134,6 +135,7 @@ def enforce_disk_headroom(
     nvme_budget_gb: float = DEFAULT_NVME_BUDGET_GB,
     hdd_budget_gb: float = DEFAULT_HDD_BUDGET_GB,
     min_free_gb: float = DEFAULT_MIN_FREE_GB,
+    require_hdd_mount: bool = False,
 ) -> DiskHeadroomReport:
     """Enforce NVMe and HDD directory budgets plus minimum filesystem free space."""
     if not nvme_root.exists():
@@ -155,7 +157,11 @@ def enforce_disk_headroom(
 
     hdd_used_gb: float | None = None
     hdd_free_gb: float | None = None
-    if hdd_root is not None and hdd_root.exists():
+    if hdd_root is not None:
+        if not hdd_root.exists():
+            raise CacheBudgetExceededError(f"HDD root does not exist or is unmounted: {hdd_root}")
+        if require_hdd_mount and not os.path.ismount(hdd_root):
+            raise CacheBudgetExceededError(f"HDD root is not a mounted filesystem: {hdd_root}")
         hdd_used_gb = _dir_size_bytes(hdd_root) / _GIB_BYTES
         hdd_free_gb = shutil.disk_usage(hdd_root).free / _GIB_BYTES
         if hdd_used_gb > hdd_budget_gb:
@@ -179,9 +185,13 @@ def enforce_disk_headroom(
     )
 
 
+def _tokenize_identifier(raw: str) -> list[str]:
+    prepped = raw.lower().replace("++", "pp")
+    return [tok for tok in _TOKEN_SPLIT_RE.split(prepped) if tok]
+
+
 def _normalize_identifier(raw: str) -> str:
-    tokens = [tok for tok in _TOKEN_SPLIT_RE.split(raw.lower()) if tok]
-    return "".join(tokens)
+    return "".join(_tokenize_identifier(raw))
 
 
 def verify_eval_unseen(
@@ -190,6 +200,10 @@ def verify_eval_unseen(
     eval_scene_ids: Sequence[str],
 ) -> None:
     """Fail loudly if any pipeline component has unknown provenance or dataset/scene overlap."""
+    if not provenance.components:
+        raise ContaminationError("BackboneProvenance has no components; cannot certify eval.")
+
+    eval_tokens = set(_tokenize_identifier(eval_dataset))
     norm_eval_ds = _normalize_identifier(eval_dataset)
     norm_scenes = {_normalize_identifier(sid): sid for sid in eval_scene_ids}
 
@@ -200,13 +214,21 @@ def verify_eval_unseen(
                 "cannot certify zero-shot eval unseen status."
             )
         for train_ds in comp.train_datasets:
+            train_tokens = set(_tokenize_identifier(train_ds))
             norm_train = _normalize_identifier(train_ds)
             if not norm_train:
                 continue
-            if norm_train == norm_eval_ds or (
-                len(norm_eval_ds) >= 4
-                and (norm_eval_ds in norm_train or norm_train in norm_eval_ds)
-            ):
+            ds_overlap = (
+                norm_train == norm_eval_ds
+                or (
+                    len(norm_eval_ds) >= 3
+                    and len(norm_train) >= 3
+                    and (norm_eval_ds in norm_train or norm_train in norm_eval_ds)
+                )
+                or (len(norm_eval_ds) >= 3 and norm_eval_ds in train_tokens)
+                or (len(norm_train) >= 3 and norm_train in eval_tokens)
+            )
+            if ds_overlap:
                 raise ContaminationError(
                     f"Component {comp.name!r} trained on {train_ds!r}, which overlaps "
                     f"eval dataset {eval_dataset!r}."
@@ -335,6 +357,8 @@ def check_promotion_gate(
     dev_compute_margin: float = DEFAULT_DEV_COMPUTE_MARGIN,
     floor_safety_factor: float = DEFAULT_FLOOR_SAFETY_FACTOR,
     tracked_regime_regressions: Sequence[tuple[RegimeKey, str, float]] | None = None,
+    literature_entries: Sequence[LiteratureEntry] | None = None,
+    require_literature_linkage: bool = True,
 ) -> PromotionGateReport:
     """Enforce all margin-buffered sealed-eval promotion criteria on paired dev runs."""
     prereg = candidate_dev_entry.prereg
@@ -547,6 +571,31 @@ def check_promotion_gate(
 
     checks.append(GateCheckItem(name="verified_visual_artifacts", passed=vis_ok, detail=vis_detail))
 
+    needs_lit = prereg.role in ("geometric_candidate", "semantic_candidate", "hybrid_candidate")
+    if needs_lit and require_literature_linkage:
+        if not prereg.prior_art_ids:
+            lit_ok = False
+            lit_detail = "prior_art_ids must be non-empty for candidate promotion"
+            reasons.append("Candidate pre-registration has empty prior_art_ids.")
+        elif literature_entries is None:
+            lit_ok = False
+            lit_detail = "literature_entries not provided to verify prior_art_ids"
+            reasons.append("Literature ledger must be provided to verify candidate prior_art_ids.")
+        else:
+            known_ids = {item.paper_id for item in literature_entries}
+            missing_ids = [pid for pid in prereg.prior_art_ids if pid not in known_ids]
+            if missing_ids:
+                lit_ok = False
+                lit_detail = f"unknown prior_art_ids: {missing_ids}"
+                reasons.append(f"Phantom prior_art_ids not in literature.jsonl: {missing_ids}")
+            else:
+                lit_ok = True
+                lit_detail = f"linked {len(prereg.prior_art_ids)} prior_art_id(s)"
+    else:
+        lit_ok = True
+        lit_detail = "literature linkage not required"
+    checks.append(GateCheckItem(name="literature_linkage", passed=lit_ok, detail=lit_detail))
+
     all_passed = all(c.passed for c in checks) and ctrl_passed
     return PromotionGateReport(
         passed=all_passed,
@@ -590,6 +639,9 @@ def evaluate_surface_pipeline(
     seed: int = 0,
     normal_sign_mode: NormalSignMode = "oriented",
     normalize_taus_by_extent: bool = True,
+    setup_s: float = 0.0,
+    train_s: float = 0.0,
+    peak_vram_gb: float = 0.0,
 ) -> tuple[
     dict[str, SurfaceMetrics],
     SurfaceMetrics,
@@ -622,13 +674,61 @@ def evaluate_surface_pipeline(
 
     agg = aggregate_surface_metrics(per_scene)
     compute = ComputeProfile(
-        setup_s=0.0,
-        train_s=0.0,
+        setup_s=setup_s,
+        train_s=train_s,
         infer_s=infer_total,
-        total_s=infer_total,
-        peak_vram_gb=0.0,
+        total_s=setup_s + train_s + infer_total,
+        peak_vram_gb=peak_vram_gb,
     )
     return per_scene, agg, pred_surfaces, compute
+
+
+def _derive_run_status(
+    prereg: HypothesisPreReg,
+    cand_per_scene: dict[str, SurfaceMetrics],
+    base_per_scene: dict[str, SurfaceMetrics],
+    registry: RegimeRegistry | None,
+) -> RunStatus:
+    if prereg.role == "baseline":
+        return "baseline"
+    if prereg.role == "diagnostic":
+        return "diagnostic"
+
+    ordered_scenes = sorted(cand_per_scene.keys())
+    cand_vals = [
+        cand_per_scene[sid].extract_metric(prereg.primary_metric) for sid in ordered_scenes
+    ]
+    base_vals = [
+        base_per_scene[sid].extract_metric(prereg.primary_metric) for sid in ordered_scenes
+    ]
+    boot = paired_bootstrap_ci(
+        values_a=cand_vals,
+        values_b=base_vals,
+        n_boot=10_000,
+        alpha=0.05,
+        seed=0,
+        direction=prereg.direction,
+    )
+    if prereg.direction == "lower_is_better":
+        effect = -boot.mean_diff
+        ci_good = boot.ci_high < 0.0
+        ci_bad = boot.ci_low > 0.0
+    else:
+        effect = boot.mean_diff
+        ci_good = boot.ci_low > 0.0
+        ci_bad = boot.ci_high < 0.0
+
+    floor_val = 0.0
+    if registry is not None:
+        key = noise_floor_storage_key(prereg.regime, prereg.primary_metric)
+        if key in registry.noise_floors:
+            floor_val = registry.noise_floors[key].floor_value
+
+    if effect > floor_val and ci_good and boot.win_rate > 0.5:
+        return "supported"
+    if effect <= 0.0 or ci_bad:
+        return "unsupported"
+    return "inconclusive"
 
 
 def run_paired_experiment(
@@ -649,16 +749,32 @@ def run_paired_experiment(
     non_semantic_dev_entry: LedgerEntry | None = None,
     null_control_dev_entry: LedgerEntry | None = None,
     candidate_dev_entry: LedgerEntry | None = None,
+    baseline_provenance: BackboneProvenance | None = None,
+    literature_entries: Sequence[LiteratureEntry] | None = None,
+    tracked_regime_regressions: Sequence[tuple[RegimeKey, str, float]] | None = None,
     alignment_mode: AlignmentMode = "none",
     n_samples: int = 50_000,
     seed: int = 0,
     eval_compute_cap: float = DEFAULT_EVAL_COMPUTE_CAP,
+    error_vmax: float = 0.05,
+    setup_s: float = 0.0,
+    train_s: float = 0.0,
+    peak_vram_gb: float = 0.0,
+    nvme_root: Path | None = None,
+    hdd_root: Path | None = None,
 ) -> LedgerEntry:
     """Execute a paired surface experiment with provenance, visual rendering, and ledger logging."""
+    if nvme_root is not None:
+        enforce_disk_headroom(nvme_root=nvme_root, hdd_root=hdd_root)
+
     scene_ids = tuple(s.scene_id for s in sorted(scenes, key=lambda item: item.scene_id))
 
     if split == "eval":
         verify_eval_unseen(provenance, eval_dataset=eval_dataset, eval_scene_ids=scene_ids)
+        if baseline_provenance is not None:
+            verify_eval_unseen(
+                baseline_provenance, eval_dataset=eval_dataset, eval_scene_ids=scene_ids
+            )
         if registry is None or non_semantic_dev_entry is None or candidate_dev_entry is None:
             raise PromotionGateError(
                 "Sealed eval runs require registry, candidate_dev_entry, "
@@ -670,6 +786,8 @@ def run_paired_experiment(
             null_control_dev_entry=null_control_dev_entry,
             registry=registry,
             required_visuals=True,
+            tracked_regime_regressions=tracked_regime_regressions,
+            literature_entries=literature_entries,
         )
         if not gate.passed:
             raise PromotionGateError(
@@ -682,6 +800,9 @@ def run_paired_experiment(
         alignment_mode=alignment_mode,
         n_samples=n_samples,
         seed=seed,
+        setup_s=setup_s,
+        train_s=train_s,
+        peak_vram_gb=peak_vram_gb,
     )
     base_per_scene, _, base_surfs, base_compute = evaluate_surface_pipeline(
         scenes=scenes,
@@ -730,12 +851,13 @@ def run_paired_experiment(
         output_dir=visuals_root / run_id,
         scene_inputs=vis_inputs,
         regime_label=prereg.regime.canonical_key,
+        error_vmax=error_vmax,
     )
     vis_ok, vis_reasons = verify_visual_manifest(manifest)
     if not vis_ok:
         raise VisualArtifactError("; ".join(vis_reasons))
 
-    status: RunStatus = "baseline" if prereg.role == "baseline" else "supported"
+    status = _derive_run_status(prereg, cand_per_scene, base_per_scene, registry)
     entry = LedgerEntry(
         run_id=run_id,
         split=split,

@@ -29,6 +29,7 @@ from surf3d.schema import (
     HypothesisPreReg,
     HypothesisRole,
     LedgerEntry,
+    LiteratureEntry,
     NoiseFloorRecord,
     RegimeKey,
     RegimeRegistry,
@@ -113,6 +114,23 @@ def _make_visuals_for_entry(
         ],
         regime_label=regime.canonical_key,
         panel_size=(120, 90),
+    )
+
+
+def _make_lit(paper_id: str = "p1") -> LiteratureEntry:
+    return LiteratureEntry(
+        paper_id=paper_id,
+        title="Prior Work Surface Refiner",
+        authors="A. Author",
+        venue_or_arxiv="SIGGRAPH 2026",
+        pub_date="2026-07-01",
+        siggraph_cutoff_status="pre_cutoff",
+        mechanism_family="bilateral",
+        targeted_artifacts=("waviness",),
+        uses_semantics=False,
+        baseline_relevance="direct_baseline",
+        notes="Baseline mechanism.",
+        url="https://example.org/p1",
     )
 
 
@@ -230,7 +248,7 @@ def test_regime_mismatch_raises_hard(tmp_path: Path) -> None:
     cand = _make_dev_entry("cand", reg_a, "geometric_candidate", {"s1": 0.01}, 1.0, vis)
     ctrl_b = _make_dev_entry("ctrl", reg_b, "control_non_semantic", {"s1": 0.02}, 1.0, None)
     with pytest.raises(RegimeMismatchError):
-        check_promotion_gate(cand, ctrl_b, None, registry)
+        check_promotion_gate(cand, ctrl_b, None, registry, literature_entries=[_make_lit()])
 
 
 def test_promotion_gate_blocks_margin_missing_null_majority_and_visuals(tmp_path: Path) -> None:
@@ -253,6 +271,7 @@ def test_promotion_gate_blocks_margin_missing_null_majority_and_visuals(tmp_path
     vis = _make_visuals_for_entry(tmp_path, "cand_ok", reg)
     scenes_cand = {"s1": 0.010, "s2": 0.011, "s3": 0.009, "s4": 0.012}
     scenes_ctrl = {"s1": 0.020, "s2": 0.021, "s3": 0.019, "s4": 0.022}
+    lit = [_make_lit("p1")]
 
     cand_ok = _make_dev_entry("cand_ok", reg, "semantic_candidate", scenes_cand, 1.04, vis)
     ctrl_non_sem = _make_dev_entry(
@@ -260,18 +279,24 @@ def test_promotion_gate_blocks_margin_missing_null_majority_and_visuals(tmp_path
     )
     ctrl_null = _make_dev_entry("ctrl_null", reg, "control_null_semantic", scenes_ctrl, 1.02, None)
 
-    # Full pass when all checks including two-control + visuals + buffered compute margin hold.
-    ok_report = check_promotion_gate(cand_ok, ctrl_non_sem, ctrl_null, registry)
+    # Full pass when all checks including two-control + visuals + buffered compute + lit hold.
+    ok_report = check_promotion_gate(
+        cand_ok, ctrl_non_sem, ctrl_null, registry, literature_entries=lit
+    )
     assert ok_report.passed
 
     # Razor's-edge compute ratio (1.12x <= eval 1.15x, but > dev 1.08x margin) MUST block.
     cand_slow = _make_dev_entry("cand_slow", reg, "semantic_candidate", scenes_cand, 1.12, vis)
-    slow_report = check_promotion_gate(cand_slow, ctrl_non_sem, ctrl_null, registry)
+    slow_report = check_promotion_gate(
+        cand_slow, ctrl_non_sem, ctrl_null, registry, literature_entries=lit
+    )
     assert not slow_report.passed
     assert any("buffered dev margin" in r for r in slow_report.reasons)
 
     # Missing null control for semantic candidate MUST block.
-    no_null_report = check_promotion_gate(cand_ok, ctrl_non_sem, None, registry)
+    no_null_report = check_promotion_gate(
+        cand_ok, ctrl_non_sem, None, registry, literature_entries=lit
+    )
     assert not no_null_report.passed
     assert any("null-semantic" in r for r in no_null_report.reasons)
 
@@ -279,15 +304,55 @@ def test_promotion_gate_blocks_margin_missing_null_majority_and_visuals(tmp_path
     cand_no_vis = _make_dev_entry(
         "cand_no_vis", reg, "geometric_candidate", scenes_cand, 1.02, None
     )
-    no_vis_report = check_promotion_gate(cand_no_vis, ctrl_non_sem, None, registry)
+    no_vis_report = check_promotion_gate(
+        cand_no_vis, ctrl_non_sem, None, registry, literature_entries=lit
+    )
     assert not no_vis_report.passed
     assert any("visual artifact" in r.lower() for r in no_vis_report.reasons)
 
     # Non-majority win rate (2/4 = 50% -> not strictly > 50%) MUST block.
     scenes_tie = {"s1": 0.010, "s2": 0.010, "s3": 0.025, "s4": 0.025}
     cand_tie = _make_dev_entry("cand_tie", reg, "geometric_candidate", scenes_tie, 1.02, vis)
-    tie_report = check_promotion_gate(cand_tie, ctrl_non_sem, None, registry)
+    tie_report = check_promotion_gate(
+        cand_tie, ctrl_non_sem, None, registry, literature_entries=lit
+    )
     assert not tie_report.passed
+
+    # Missing or phantom literature linkage MUST block.
+    no_lit_report = check_promotion_gate(
+        cand_ok, ctrl_non_sem, ctrl_null, registry, literature_entries=None
+    )
+    assert not no_lit_report.passed
+    phantom_lit_report = check_promotion_gate(
+        cand_ok, ctrl_non_sem, ctrl_null, registry, literature_entries=[_make_lit("other_paper")]
+    )
+    assert not phantom_lit_report.passed
+
+    # Cross-regime regression beyond another regime's noise floor MUST block.
+    other_reg = _make_regime("other_regime")
+    reg_with_other = register_noise_floor(
+        reg_path,
+        NoiseFloorRecord(
+            regime=other_reg,
+            metric_name="chamfer_l1",
+            floor_value=0.003,
+            method="repeat",
+            n_repeats=3,
+            dev_scene_ids=("s1",),
+            git_commit="abc",
+            timestamp_utc="2026-12-06T09:05:00+00:00",
+        ),
+    )
+    reg_report = check_promotion_gate(
+        cand_ok,
+        ctrl_non_sem,
+        ctrl_null,
+        reg_with_other,
+        literature_entries=lit,
+        tracked_regime_regressions=[(other_reg, "chamfer_l1", 0.010)],
+    )
+    assert not reg_report.passed
+    assert any("other_regime" in r for r in reg_report.reasons)
 
 
 def test_run_paired_experiment_end_to_end_and_gate_block(tmp_path: Path) -> None:
@@ -360,3 +425,44 @@ def test_run_paired_experiment_end_to_end_and_gate_block(tmp_path: Path) -> None
             visuals_root=vis_root,
             n_samples=400,
         )
+
+    # Candidate strictly worse than baseline must be logged as status='unsupported'.
+    assert entry.status == "supported"
+    bad_entry = run_paired_experiment(
+        run_id="dev_run_bad",
+        split="dev",
+        prereg=prereg,
+        scenes=scenes,
+        candidate_fn=lambda s: SurfaceRepresentation.from_surfels(
+            s.raw_surface.points + np.array([0.0, 0.0, 0.1]), s.raw_surface.normals
+        ),
+        baseline_fn=lambda s: s.gt_surface,
+        provenance=_make_prov(),
+        eval_dataset="eth3d_eval",
+        git_commit="abc",
+        config_hash="cfg",
+        physical_diagnosis="Worsened surface error.",
+        ledger_path=dev_log,
+        visuals_root=vis_root,
+        n_samples=400,
+    )
+    assert bad_entry.status == "unsupported"
+
+
+def test_provenance_aliases_and_unmounted_hdd_guard(tmp_path: Path) -> None:
+    with pytest.raises(ContaminationError):
+        verify_eval_unseen(
+            _make_prov(datasets=("dtu_mvs",)), eval_dataset="dtu", eval_scene_ids=("s1",)
+        )
+    with pytest.raises(ContaminationError):
+        verify_eval_unseen(
+            _make_prov(datasets=("ScanNet++",)), eval_dataset="scannetpp", eval_scene_ids=("s1",)
+        )
+    # Short unrelated token must not false-trigger substring match.
+    verify_eval_unseen(
+        _make_prov(datasets=("a", "co3d")), eval_dataset="scannetpp", eval_scene_ids=("s1",)
+    )
+
+    missing_hdd = tmp_path / "unmounted_hdd"
+    with pytest.raises(CacheBudgetExceededError, match="does not exist or is unmounted"):
+        enforce_disk_headroom(nvme_root=tmp_path, hdd_root=missing_hdd)

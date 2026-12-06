@@ -272,6 +272,34 @@ def _kdtree_query_knn(tree: cKDTree, pts: FloatArray, k: int) -> tuple[FloatArra
     return dists, idx
 
 
+def _pca_core_frame(
+    pts: FloatArray,
+    filter_gross_outliers: bool = True,
+) -> tuple[FloatArray, FloatArray, float]:
+    """Compute outlier-resistant centroid, right-handed PCA basis, and RMS radius."""
+    if filter_gross_outliers and pts.shape[0] >= 8:
+        med = np.median(pts, axis=0)
+        d = np.linalg.norm(pts - med, axis=1)
+        med_d = float(np.median(d))
+        if med_d > 1e-9:
+            keep = d <= 2.5 * med_d
+            core = pts[keep] if int(np.sum(keep)) >= 6 else pts
+        else:
+            core = pts
+    else:
+        core = pts
+    center = np.mean(core, axis=0)
+    centered = core - center
+    cov = (centered.T @ centered) / float(core.shape[0])
+    evals, evecs = np.linalg.eigh(cov)
+    order = np.argsort(evals)[::-1]
+    basis = evecs[:, order]
+    if float(np.linalg.det(basis)) < 0.0:
+        basis[:, 2] *= -1.0
+    rms_rad = float(np.sqrt(np.mean(np.sum(centered * centered, axis=1))))
+    return center, basis, rms_rad
+
+
 def resolve_alignment(
     pred_points: FloatArray,
     gt_points: FloatArray,
@@ -330,20 +358,69 @@ def resolve_alignment(
     with_scale = mode == "sim3_trimmed_icp"
     effective_trim = trim_ratio if mode == "sim3_trimmed_icp" else 1.0
 
-    # Deterministic initialization: match centroid (and median radius for Sim(3) ICP).
-    cur_rot = eye.copy()
-    src_center = np.mean(src, axis=0)
-    dst_center = np.mean(dst, axis=0)
-    if with_scale:
-        src_rad = float(np.median(np.linalg.norm(src - src_center, axis=1)))
-        dst_rad = float(np.median(np.linalg.norm(dst - dst_center, axis=1)))
-        cur_scale = dst_rad / max(src_rad, 1e-9) if src_rad > 1e-9 else 1.0
-        cur_trans = dst_center - cur_scale * src_center
-    else:
-        cur_scale = 1.0
-        cur_trans = dst_center - src_center
+    # Deterministic multi-start PCA + outlier-filtered initialization across proper rotations.
+    src_c, src_e, src_r = _pca_core_frame(src, filter_gross_outliers=with_scale)
+    dst_c, dst_e, dst_r = _pca_core_frame(dst, filter_gross_outliers=with_scale)
+    init_scale = (dst_r / max(src_r, 1e-9)) if (with_scale and src_r > 1e-9) else 1.0
 
-    # Subsample deterministically during ICP iterations if dense, then apply exact transform.
+    signs = (
+        np.diag(np.array([1.0, 1.0, 1.0], dtype=np.float64)),
+        np.diag(np.array([1.0, -1.0, -1.0], dtype=np.float64)),
+        np.diag(np.array([-1.0, 1.0, -1.0], dtype=np.float64)),
+        np.diag(np.array([-1.0, -1.0, 1.0], dtype=np.float64)),
+    )
+    init_rots: list[FloatArray] = [eye.copy()] + [dst_e @ s_mat @ src_e.T for s_mat in signs]
+
+    dst_tree = cKDTree(dst)
+    max_coarse_pts = 1500
+    if src.shape[0] > max_coarse_pts:
+        step_c = max(1, src.shape[0] // max_coarse_pts)
+        src_coarse = src[::step_c][:max_coarse_pts]
+    else:
+        src_coarse = src
+
+    best_score = float("inf")
+    cur_rot = eye.copy()
+    cur_scale = init_scale
+    cur_trans = dst_c - init_scale * src_c
+    n_keep_coarse = (
+        max(4, int(np.floor(effective_trim * src_coarse.shape[0])))
+        if effective_trim < 1.0
+        else src_coarse.shape[0]
+    )
+
+    for r0 in init_rots:
+        t0 = dst_c - init_scale * (r0 @ src_c)
+        cr = r0.copy()
+        ct = t0.copy()
+        cs = init_scale
+        for ci in range(8):
+            tr = cs * (src_coarse @ cr.T) + ct
+            c_dists, c_idx = _kdtree_query_1nn(dst_tree, tr)
+            if effective_trim < 1.0:
+                c_order = np.argsort(c_dists, kind="mergesort")[:n_keep_coarse]
+                c_src = src_coarse[c_order]
+                c_dst = dst[c_idx[c_order]]
+            else:
+                c_src = src_coarse
+                c_dst = dst[c_idx]
+            if with_scale and ci >= 3:
+                cr, ct, cs = _fit_umeyama_or_rigid(c_src, c_dst, with_scale=True)
+            else:
+                cr, ct, _ = _fit_umeyama_or_rigid(cs * c_src, c_dst, with_scale=False)
+
+        tr_eval = cs * (src_coarse @ cr.T) + ct
+        eval_dists, _ = _kdtree_query_1nn(dst_tree, tr_eval)
+        if effective_trim < 1.0:
+            kept_c = np.partition(eval_dists, n_keep_coarse - 1)[:n_keep_coarse]
+            score = float(np.sqrt(np.mean(np.square(kept_c))))
+        else:
+            score = float(np.sqrt(np.mean(np.square(eval_dists))))
+        if score < best_score:
+            best_score = score
+            cur_rot, cur_trans, cur_scale = cr, ct, cs
+
+    # Subsample deterministically during ICP refinement if dense, then apply exact transform.
     max_icp_pts = 8000
     if src.shape[0] > max_icp_pts:
         step = max(1, src.shape[0] // max_icp_pts)
@@ -351,10 +428,8 @@ def resolve_alignment(
     else:
         src_sub = src
 
-    dst_tree = cKDTree(dst)
     prev_rmse = float("inf")
     iters_done = 0
-    warmup_iters = min(6, max_iters // 3) if with_scale else 0
 
     for it in range(1, max_iters + 1):
         iters_done = it
@@ -372,17 +447,12 @@ def resolve_alignment(
             inlier_dists = dists
 
         rmse = float(np.sqrt(np.mean(np.square(inlier_dists))))
-        if it <= warmup_iters:
-            cur_rot, cur_trans, _ = _fit_umeyama_or_rigid(
-                cur_scale * src_matched, dst_matched, with_scale=False
-            )
-        else:
-            cur_rot, cur_trans, cur_scale = _fit_umeyama_or_rigid(
-                src_matched, dst_matched, with_scale=with_scale
-            )
-            if it > warmup_iters + 1 and abs(prev_rmse - rmse) <= tol:
-                prev_rmse = rmse
-                break
+        cur_rot, cur_trans, cur_scale = _fit_umeyama_or_rigid(
+            src_matched, dst_matched, with_scale=with_scale
+        )
+        if it > 2 and abs(prev_rmse - rmse) <= tol:
+            prev_rmse = rmse
+            break
         prev_rmse = rmse
 
     final_pts = cur_scale * (src @ cur_rot.T) + cur_trans
@@ -409,19 +479,20 @@ def resolve_alignment(
 def detect_gt_boundary_mask(
     gt_points: FloatArray,
     gt_normals: FloatArray,
-    k: int = 16,
+    k: int = 20,
     normal_discontinuity_deg: float = 25.0,
-    curvature_quantile: float = 0.85,
+    curvature_quantile: float = 0.92,
+    max_gap_deg: float = 145.0,
 ) -> BoolArray:
     """Deterministically flag crease, occlusion-edge, and high-curvature GT surface points."""
     pts = _as_float_nx3(gt_points, "gt_points")
     norms = _normalize_vectors(_as_float_nx3(gt_normals, "gt_normals"))
     if pts.shape[0] != norms.shape[0]:
         raise ValueError("gt_points and gt_normals must have identical length")
-    if pts.shape[0] < 4:
+    if pts.shape[0] < 6:
         return np.zeros(pts.shape[0], dtype=np.bool_)
 
-    k_eff = min(max(4, k), pts.shape[0])
+    k_eff = min(max(6, k), pts.shape[0])
     tree = cKDTree(pts)
     dists, nn_idx = _kdtree_query_knn(tree, pts, k_eff)
 
@@ -432,20 +503,28 @@ def detect_gt_boundary_mask(
     max_angles = np.max(angles_deg, axis=1)
     crease_mask = max_angles >= normal_discontinuity_deg
 
-    # 2. Open-surface / occlusion boundary detection via tangent-plane k-NN asymmetry.
-    nbr_pts = pts[nn_idx[:, 1:]]
-    rel = nbr_pts - pts[:, None, :]
-    # Project offsets onto each point's tangent plane.
-    proj_normal = np.sum(rel * norms[:, None, :], axis=2, keepdims=True)
-    tangent_rel = rel - proj_normal * norms[:, None, :]
-    mean_tangent_offset = np.linalg.norm(np.mean(tangent_rel, axis=1), axis=1)
-    mean_nbr_dist = np.maximum(np.mean(dists[:, 1:], axis=1), 1e-9)
-    asymmetry_ratio = mean_tangent_offset / mean_nbr_dist
-    open_edge_mask = asymmetry_ratio >= 0.42
+    # 2. Open-surface / occlusion boundary detection via tangent-plane angular-gap test.
+    z_axis = np.array([[0.0, 0.0, 1.0]], dtype=np.float64)
+    x_axis = np.array([[1.0, 0.0, 0.0]], dtype=np.float64)
+    use_z = np.abs(norms[:, 2:3]) < 0.9
+    ref = np.where(use_z, z_axis, x_axis)
+    t1 = _normalize_vectors(np.cross(norms, ref))
+    t2 = np.cross(norms, t1)
+
+    rel = pts[nn_idx[:, 1:]] - pts[:, None, :]
+    proj_normal = np.sum(rel * norms[:, None, :], axis=2)
+    u_coord = np.sum(rel * t1[:, None, :], axis=2)
+    v_coord = np.sum(rel * t2[:, None, :], axis=2)
+    azim = np.sort(np.arctan2(v_coord, u_coord), axis=1)
+    interior_gaps = np.diff(azim, axis=1)
+    wrap_gap = (azim[:, 0] + 2.0 * np.pi) - azim[:, -1]
+    max_azim_gap_deg = np.degrees(np.maximum(np.max(interior_gaps, axis=1), wrap_gap))
+    open_edge_mask = max_azim_gap_deg >= max_gap_deg
 
     # 3. High local surface variation (height above tangent plane relative to neighborhood scale).
-    tangent_variation = np.sqrt(np.mean(np.square(proj_normal[:, :, 0]), axis=1)) / mean_nbr_dist
-    high_var_thresh = max(0.08, float(np.quantile(tangent_variation, curvature_quantile)))
+    mean_nbr_dist = np.maximum(np.mean(dists[:, 1:], axis=1), 1e-9)
+    tangent_variation = np.sqrt(np.mean(np.square(proj_normal), axis=1)) / mean_nbr_dist
+    high_var_thresh = max(0.18, float(np.quantile(tangent_variation, curvature_quantile)))
     curvature_mask = tangent_variation >= high_var_thresh
 
     combined: BoolArray = np.asarray(crease_mask | open_edge_mask | curvature_mask, dtype=np.bool_)
